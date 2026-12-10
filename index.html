@@ -302,7 +302,7 @@ function contactCard(c, showWhen){
   }
   return '<div class="card tap" onclick="openContact(\''+c.id+'\')"><div class="row">'+
     '<div class="av">'+esc(initials(c.nome))+'</div>'+
-    '<div class="grow"><div class="name">'+esc(c.nome)+'</div><div class="sub">'+esc(c.interesse||c.zona||'')+'</div></div>'+
+    '<div class="grow"><div class="name">'+esc(c.nome)+(c.qual?' <span style="font-size:13px">'+(c.qual.temp==='quente'?'🔥':(c.qual.temp==='morno'?'🌤️':'❄️'))+'</span>':'')+'</div><div class="sub">'+esc(c.interesse||c.zona||'')+'</div></div>'+
     right+'</div>'+
     '<div>'+tagTipo(c.tipo)+tagEstado(c.estado)+(c.zona&&c.zona!=='Outra'?'<span class="tag">'+esc(c.zona)+'</span>':'')+'</div></div>';
 }
@@ -508,6 +508,178 @@ function pesqRun(){
   res.sort(function(a,b){ return b.s-a.s; });
   el.innerHTML=res.length?'<div class="note" style="margin-bottom:6px">'+res.length+' resultado'+(res.length>1?'s':'')+'</div>'+res.slice(0,60).map(function(r){ return r.h; }).join(''):'<div class="empty">Nada encontrado para “'+esc(pesqQ)+'”.</div>';
 }
+/* ================= 1) QUALIFICAÇÃO DO CONTACTO (temperatura, o que sei, o que falta perguntar) ================= */
+var qualPend={};
+function qualTag(q){ if(!q) return ''; var t=q.temp; return '<span class="tag '+(t==='quente'?'red':(t==='morno'?'gold':'blue'))+'">'+(t==='quente'?'🔥 Quente':(t==='morno'?'🌤️ Morno':'❄️ Frio'))+'</span>'; }
+function qualCtx(c){
+  var hs=(c.hist||[]).slice(-14).map(function(x){ return {d:x.d, canal:x.canal, txt:String(x.txt||'').slice(0,600)}; });
+  var ags=(c.ag||[]).slice(-6).map(function(a){ return {d:a.d, tipo:a.tipo, nota:a.nota||'', feito:!!a.feito, res:a.res||''}; });
+  return {nome:c.nome, tipo:c.tipo, estado:c.estado, origem:c.origem, zona:c.zona, interesse:c.interesse, valor:c.orcamento, notas:String(c.notas||'').slice(0,1500), procura:c.procura||null, contrato:c.ang?{estado:c.ang.estado, fim:c.ang.fim}:null, criado:c.criado, historico:hs, agendamentos:ags};
+}
+function qualificar(cid, silencioso){
+  var c=byId(cid); if(!c||!sess||qualPend[cid]) return; qualPend[cid]=1;
+  var box=document.getElementById('qualbox'); if(box && !silencioso) box.innerHTML='<div class="spin">A qualificar…</div>';
+  withToken(function(t){
+    if(!t){ delete qualPend[cid]; return; }
+    xhr('POST', SB_URL+'/functions/v1/qualificar-ia', {apikey:SB_KEY, Authorization:'Bearer '+t, 'Content-Type':'application/json'}, JSON.stringify({contacto:qualCtx(c), hoje:nowLocal()}), function(st,j){
+      delete qualPend[cid];
+      var c2=byId(cid); if(!c2) return;
+      if(st===200 && j && j.temperatura){ c2.qual={d:nowLocal(), temp:j.temperatura, porque:j.porque, sabe:j.sabe||[], lacunas:j.lacunas||[], prox:j.proxima_acao, n:(c2.hist||[]).length}; save(c2); }
+      else if(!silencioso) toast('A IA não respondeu — tente de novo');
+      var b=document.getElementById('qualbox'); if(b) b.innerHTML=qualHtml(c2);
+    });
+  });
+}
+function qualHtml(c){
+  var q=c.qual, h='';
+  if(!q) return '<div class="note">Ainda sem qualificação.</div><button class="btn gold sm full" style="margin-top:8px" onclick="qualificar(\''+c.id+'\')">🧭 Qualificar com IA</button>';
+  var novo=(c.hist||[]).length>(q.n||0);
+  h+='<div class="row"><div class="grow">'+qualTag(q)+'</div><span class="note" style="margin:0">'+esc(fmt(q.d))+'</span></div>';
+  if(q.porque) h+='<div class="note" style="margin:6px 0">'+esc(q.porque)+'</div>';
+  if(q.sabe&&q.sabe.length) h+='<div style="margin-top:6px"><b>O que já sei</b>'+q.sabe.map(function(x){ return '<div style="font-size:14px">✓ '+esc(x)+'</div>'; }).join('')+'</div>';
+  if(q.lacunas&&q.lacunas.length){
+    h+='<div style="margin-top:8px"><b>Falta perguntar</b>';
+    for(var i=0;i<q.lacunas.length;i++) h+='<div class="row" style="padding:4px 0;border-top:'+(i?'1px solid var(--line)':'0')+'"><div class="grow" style="font-size:14px">❓ '+esc(q.lacunas[i])+'</div><button class="btn ghost sm" onclick="qualResp(\''+c.id+'\','+i+')">Respondeu</button></div>';
+    h+='<button class="btn ghost sm full" style="margin-top:6px" onclick="qualCopiar(\''+c.id+'\')">📋 Copiar perguntas</button></div>';
+  }
+  if(q.prox) h+='<div class="card" style="margin-top:8px;border-color:var(--gold)"><b>👉 Próxima ação:</b> '+esc(q.prox)+'</div>';
+  h+='<button class="btn '+(novo?'gold':'ghost')+' sm full" style="margin-top:8px" onclick="qualificar(\''+c.id+'\')">🔄 '+(novo?'Há informação nova — atualizar':'Atualizar qualificação')+'</button>';
+  return h;
+}
+function qualResp(cid, i){
+  var c=byId(cid); if(!c||!c.qual) return; var p=c.qual.lacunas[i];
+  var r=prompt('Resposta a: '+p,''); if(r===null) return;
+  c.hist=c.hist||[]; c.hist.push({d:nowLocal(), canal:'Nota', txt:'Pergunta: '+p+'\nResposta: '+(r||'(respondida)')});
+  c.qual.lacunas.splice(i,1); if(r){ c.qual.sabe=c.qual.sabe||[]; c.qual.sabe.push(r); }
+  save(c); var b=document.getElementById('qualbox'); if(b) b.innerHTML=qualHtml(c); toast('Registado no histórico');
+}
+function qualCopiar(cid){
+  var c=byId(cid); if(!c||!c.qual) return;
+  var ta=document.createElement('textarea'); ta.id='qtmp'; ta.value=c.qual.lacunas.map(function(x){ return '• '+x; }).join('\n');
+  ta.style.position='fixed'; ta.style.opacity='0'; document.body.appendChild(ta); var ok=copyEl('qtmp'); document.body.removeChild(ta);
+  toast(ok?'Perguntas copiadas':'Não foi possível copiar');
+}
+function qualBloco(c){
+  if(eRede(c)) return '';
+  if(!c.qual && !isClosed(c) && sess) setTimeout(function(){ qualificar(c.id, true); var b=document.getElementById('qualbox'); if(b && qualPend[c.id]) b.innerHTML='<div class="spin">A qualificar…</div>'; }, 200);
+  return '<h3>🧭 Qualificação</h3><div class="card" id="qualbox">'+qualHtml(c)+'</div>';
+}
+
+/* ================= 2) A MINHA VOZ (entra no manual que todas as IAs leem) ================= */
+var VOZ_INI='=== A VOZ DO JOSIMAR (como ele escreve — segue sempre nas mensagens) ===', VOZ_FIM='=== FIM DA VOZ ===';
+var VOZ_DEF={tom:'Próximo e profissional, direto e educado. Frases curtas, sem floreados. Português de Portugal. Trata por "o senhor / a senhora" ou pelo primeiro nome, nunca por "tu".',
+  uso:'Olá [nome], tudo bem?\nFico ao dispor.\nQualquer dúvida, diga-me.\nCombinado!',
+  evitar:'Prezado(a), Exmo.(a) em WhatsApp\nLinguagem de vendedor ("oportunidade única", "não perca")\nMais de 1 emoji por mensagem',
+  assin:'Josimar Souza · Consultor Imobiliário · Imotrust · AMI 27712 · 937 100 471',
+  ex:''};
+function openVoz(){
+  var h='<div class="sheet-h"><h2>A minha voz</h2><button class="x" onclick="closeModal()">×</button></div>';
+  h+='<div class="note" style="margin-bottom:8px">As IAs (follow-up, argumentos, conselhos do WhatsApp, análise) passam a escrever como si. Quanto mais exemplos reais colar, melhor.</div><div id="vozbox"><div class="spin">A carregar…</div></div>';
+  openModal(h);
+  rest('GET','/rest/v1/crm_ia_cfg?k=eq.voz&select=v',null,null,function(st,rows){
+    var e=document.getElementById('vozbox'); if(!e) return; var f=VOZ_DEF;
+    try{ if(st===200&&rows&&rows[0]) f=JSON.parse(rows[0].v); }catch(x){}
+    e.innerHTML='<label>O meu tom</label><textarea id="vtom" style="min-height:80px">'+esc(f.tom||'')+'</textarea>'+
+      '<label>Expressões que uso (uma por linha)</label><textarea id="vuso" style="min-height:80px">'+esc(f.uso||'')+'</textarea>'+
+      '<label>O que evito</label><textarea id="vevi" style="min-height:70px">'+esc(f.evitar||'')+'</textarea>'+
+      '<label>Assinatura</label><input id="vass" value="'+esc(f.assin||'')+'">'+
+      '<label>2–3 mensagens reais minhas (cole tal como as enviou)</label><textarea id="vex" style="min-height:120px" placeholder="Ex.: Olá Sr. António, tudo bem? Passei pelo prédio hoje…">'+esc(f.ex||'')+'</textarea>'+
+      '<button class="btn gold full" style="margin-top:12px" onclick="vozGuardar()">Guardar a minha voz</button>';
+  });
+}
+function vozGuardar(){
+  var f={tom:v('vtom'), uso:v('vuso'), evitar:v('vevi'), assin:v('vass'), ex:v('vex')};
+  var sec=VOZ_INI+'\n- Tom: '+f.tom+'\n- Expressões que o Josimar usa: '+f.uso.replace(/\n+/g,' | ')+'\n- Evitar: '+f.evitar.replace(/\n+/g,' | ')+'\n- Assinatura (quando a mensagem pede assinatura): '+f.assin+
+    (f.ex?'\n- Exemplos reais de mensagens dele (imita o estilo, não copies o conteúdo):\n'+f.ex.split(/\n{2,}/).map(function(x){ return '  «'+x.trim()+'»'; }).join('\n'):'')+'\n'+VOZ_FIM;
+  rest('GET','/rest/v1/crm_ia_cfg?k=eq.manual&select=v',null,null,function(st,rows){
+    if(st!==200){ toast('Sem ligação'); return; }
+    var man=rows&&rows[0]?rows[0].v:'', a=man.indexOf(VOZ_INI), b=man.indexOf(VOZ_FIM);
+    man=(a>-1&&b>a)?man.slice(0,a)+sec+man.slice(b+VOZ_FIM.length):(man+'\n\n'+sec);
+    var now=new Date().toISOString();
+    rest('POST','/rest/v1/crm_ia_cfg?on_conflict=k', JSON.stringify([{k:'manual', v:man, updated_at:now},{k:'voz', v:JSON.stringify(f), updated_at:now}]), 'resolution=merge-duplicates,return=minimal', function(st2){
+      if(st2>=200&&st2<300){ closeModal(); toast('Voz guardada — as IAs passam a escrever assim'); } else toast('Não foi possível guardar');
+    });
+  });
+}
+
+/* ================= 3) GESTOR DO NEGÓCIO (proposta aceite → CPCV → escritura) ================= */
+var NEG_EST=['Proposta aceite','CPCV assinado','Avaliação bancária','Crédito aprovado','Escritura marcada','Escritura feita','Cancelado'];
+var NEG_DOCS=['Caderneta predial','Certidão permanente (registo predial)','Licença de utilização','Certificado energético','Ficha técnica de habitação (se pós-2004)','Declaração do condomínio (sem dívidas)','Distrate / declaração de dívida ao banco','Plantas do imóvel','Identificação das partes','Aprovação final do crédito (comprador)','IMT e Imposto do Selo pagos (comprador)'];
+function negAtivo(c){ return c.neg && c.neg.estado!=='Escritura feita' && c.neg.estado!=='Cancelado'; }
+function negDocsOk(n){ var k=0; for(var i=0;i<NEG_DOCS.length;i++) if(n.docs&&n.docs[NEG_DOCS[i]]) k++; return k; }
+function diasAte(d){ var x=dDate(String(d||'').slice(0,10)); if(!x) return null; var h=new Date(); h.setHours(0,0,0,0); return Math.round((x-h)/86400000); }
+function negBloco(c){
+  if(eRede(c)) return '';
+  var n=c.neg, h='<h3>🤝 Negócio</h3>';
+  if(!n) return h+'<button class="btn ghost full" onclick="negForm(\''+c.id+'\')">＋ Abrir negócio (proposta aceite)</button>';
+  var dE=diasAte(n.escritura||n.prazo), ok=negDocsOk(n);
+  h+='<div class="card tap" onclick="negForm(\''+c.id+'\')"><div class="row"><div class="grow"><b>'+esc(n.imovel||'Negócio')+'</b><div class="sub">'+(n.preco?eur(n.preco)+' · ':'')+esc(n.outra||'')+'</div></div><span class="tag '+(n.estado==='Escritura feita'?'green':(n.estado==='Cancelado'?'':'gold'))+'">'+esc(n.estado)+'</span></div>';
+  h+='<div class="note" style="margin-top:6px">'+[n.cpcv?'CPCV '+fmtDia(n.cpcv):'', n.sinal?'sinal '+eur(n.sinal):'', n.avaliacao?'avaliação '+fmtDia(n.avaliacao):'', (n.escritura||n.prazo)?'escritura '+(n.escritura?fmtDia(n.escritura):'até '+fmtDia(n.prazo))+(dE!=null&&dE>=0?' (faltam '+dE+' dias)':''):''].filter(function(x){return x;}).join(' · ')+'</div>';
+  h+='<div style="height:6px;border-radius:3px;background:var(--line);margin-top:8px;overflow:hidden"><div style="height:100%;width:'+Math.round(100*ok/NEG_DOCS.length)+'%;background:var(--green)"></div></div><div class="note" style="margin-top:4px">Documentos: '+ok+'/'+NEG_DOCS.length+'</div></div>';
+  return h;
+}
+function negForm(cid){
+  var c=byId(cid); if(!c) return; var n=c.neg||{estado:'Proposta aceite', docs:{}}, i;
+  var imv=db.imoveis.filter(function(m){ return m.dono===c.id; })[0];
+  var h='<div class="sheet-h"><h2>Negócio — '+esc(c.nome)+'</h2><button class="x" onclick="openContact(\''+cid+'\')">×</button></div>';
+  h+='<label>Estado</label><select id="nest">'+opts(NEG_EST,n.estado)+'</select>';
+  h+='<label>Imóvel</label><input id="nimv" value="'+esc(n.imovel||(imv?imvTitulo(imv):c.interesse||''))+'" placeholder="Ex.: T2 Alfragide, Rua …">';
+  h+='<div class="g2"><div><label>Preço acordado (€)</label><input id="npre" type="number" inputmode="numeric" value="'+esc(n.preco||(c.ang&&c.ang.preco)||'')+'"></div><div><label>Sinal no CPCV (€)</label><input id="nsin" type="number" inputmode="numeric" value="'+esc(n.sinal||'')+'"></div></div>';
+  h+='<label>'+(vendedor(c)?'Comprador':'Vendedor')+' (nome / contacto)</label><input id="nout" value="'+esc(n.outra||'')+'">';
+  h+='<div class="g2"><div><label>Data do CPCV</label><input id="ncpcv" type="date" value="'+esc(n.cpcv||'')+'"></div><div><label>Prazo da escritura</label><input id="nprazo" type="date" value="'+esc(n.prazo||'')+'"></div></div>';
+  h+='<div class="g2"><div><label>Avaliação bancária</label><input id="naval" type="date" value="'+esc(n.avaliacao||'')+'"></div><div><label>Banco</label><input id="nban" value="'+esc(n.banco||'')+'"></div></div>';
+  h+='<label>Escritura marcada (dia e hora)</label><input id="nesc" type="datetime-local" value="'+esc(n.escritura||'')+'">';
+  h+='<h3>Documentos</h3><div class="card" id="ndocs">';
+  for(i=0;i<NEG_DOCS.length;i++){ var d=NEG_DOCS[i], on=n.docs&&n.docs[d]; h+='<label style="display:flex;align-items:center;gap:10px;margin:6px 0;text-transform:none;letter-spacing:0;font-size:15px;color:var(--ink);font-weight:500"><input type="checkbox" data-d="'+esc(d)+'" '+(on?'checked':'')+' style="width:22px;height:22px">'+esc(d)+'</label>'; }
+  h+='</div><label>Notas</label><textarea id="nnot">'+esc(n.nota||'')+'</textarea>';
+  h+='<div class="note" style="margin-top:6px">Ao guardar, a app marca na agenda o CPCV, a avaliação, a escritura e um lembrete 10 dias antes do prazo para confirmar documentos e banco.</div>';
+  h+='<button class="btn gold full" style="margin-top:10px" onclick="negSave(\''+cid+'\')">Guardar negócio</button>';
+  if(c.neg) h+='<button class="btn red full" style="margin-top:8px" onclick="negDel(\''+cid+'\')">Apagar negócio</button>';
+  openModal(h);
+}
+function negAg(c, key, quando, tipo, nota){
+  c.neg.ags=c.neg.ags||{}; c.ag=c.ag||[]; var id=c.neg.ags[key], a=null, i;
+  for(i=0;i<c.ag.length;i++) if(c.ag[i].id===id) a=c.ag[i];
+  if(!quando){ if(a&&!a.feito) c.ag=c.ag.filter(function(x){ return x.id!==id; }); delete c.neg.ags[key]; return; }
+  if(a){ if(!a.feito){ a.d=quando; a.nota=nota; } return; }
+  if(quando<nowLocal()) return;
+  a={id:uid(), d:quando, tipo:tipo, nota:nota, feito:false}; c.ag.push(a); c.neg.ags[key]=a.id;
+}
+function negSave(cid){
+  var c=byId(cid); if(!c) return; var old=c.neg||{}, docs={}, cb=document.querySelectorAll('#ndocs input[type=checkbox]'), i;
+  for(i=0;i<cb.length;i++) if(cb[i].checked) docs[cb[i].getAttribute('data-d')]=true;
+  c.neg={estado:v('nest'), imovel:v('nimv'), preco:v('npre'), sinal:v('nsin'), outra:v('nout'), cpcv:v('ncpcv'), prazo:v('nprazo'), avaliacao:v('naval'), banco:v('nban'), escritura:v('nesc'), docs:docs, nota:v('nnot'), ags:old.ags||{}, criado:old.criado||nowLocal()};
+  var n=c.neg, t=n.imovel||'negócio';
+  if(n.estado!=='Cancelado' && n.estado!=='Escritura feita'){
+    negAg(c,'cpcv', n.cpcv&&n.estado==='Proposta aceite'?n.cpcv+'T10:00':null, 'Assinatura CMI / CPCV', 'CPCV — '+t+(n.sinal?' · sinal '+eur(n.sinal):''));
+    negAg(c,'aval', n.avaliacao?n.avaliacao+'T10:00':null, 'Avaliação do imóvel', 'Avaliação bancária'+(n.banco?' ('+n.banco+')':'')+' — '+t);
+    negAg(c,'esc', n.escritura||null, 'Escritura', 'Escritura — '+t);
+    var lemb=null; if(n.prazo){ var dl=dDate(n.prazo); if(dl){ dl.setDate(dl.getDate()-10); lemb=ymd(dl)+'T10:00'; } }
+    negAg(c,'docs', !n.escritura&&lemb?lemb:null, 'Follow-up', 'Faltam 10 dias para o prazo da escritura: confirmar documentos ('+negDocsOk(n)+'/'+NEG_DOCS.length+') e banco — '+t);
+  }
+  if(old.estado!==n.estado){ c.hist=c.hist||[]; c.hist.push({d:nowLocal(), canal:'Nota', txt:'🤝 Negócio: '+n.estado+' — '+t+(n.preco?' · '+eur(n.preco):'')}); }
+  if(n.estado==='Escritura feita' && old.estado!=='Escritura feita'){
+    if(c.ang && c.ang.estado==='Ativa'){ c.ang.estado='Vendido'; c.ang.vendidoEm=ymd(new Date()); if(n.preco) c.ang.preco=n.preco; dropRenov(c); }
+    c.estado='Angariado / Fechado'; toast('Parabéns pela escritura! 🎉');
+  } else toast('Negócio guardado');
+  save(c); render(); openContact(cid);
+}
+function negDel(cid){ var c=byId(cid); if(!c||!c.neg) return; if(!confirm('Apagar este negócio?')) return; var ids=c.neg.ags||{}; c.ag=(c.ag||[]).filter(function(a){ for(var k in ids) if(ids[k]===a.id && !a.feito) return false; return true; }); delete c.neg; save(c); render(); openContact(cid); }
+function negHojeCard(){
+  var at=db.contacts.filter(negAtivo); if(!at.length) return '';
+  var h='<h3>🤝 Negócios em curso ('+at.length+')</h3>';
+  for(var i=0;i<at.length;i++){ var c=at[i], n=c.neg, dE=diasAte(n.escritura||n.prazo), falta=NEG_DOCS.length-negDocsOk(n);
+    h+='<div class="card tap" onclick="openContact(\''+c.id+'\')"><div class="row"><div class="grow"><div class="name">'+esc(c.nome)+'</div><div class="sub">'+esc(n.imovel||'')+' · '+esc(n.estado)+'</div></div>'+(dE!=null?'<span class="tag '+(dE<=10?'red':'')+'">'+(dE<0?'prazo passou':dE+' dias')+'</span>':'')+'</div>'+(falta?'<div class="note" style="margin:4px 0 0">📄 Faltam '+falta+' documentos</div>':'')+'</div>'; }
+  return h;
+}
+function openNegocios(){
+  var all=db.contacts.filter(function(c){ return c.neg; }), h='<div class="sheet-h"><h2>Negócios</h2><button class="x" onclick="closeModal()">×</button></div>';
+  h+='<div class="note" style="margin-bottom:8px">Do momento em que a proposta é aceite até à escritura. Abra um negócio na ficha do proprietário ou do comprador.</div>';
+  var at=all.filter(negAtivo), fe=all.filter(function(c){ return !negAtivo(c); });
+  h+=at.length?negHojeCard().replace('<h3>🤝 Negócios em curso','<h3>Em curso'):'<div class="empty">Sem negócios em curso.</div>';
+  if(fe.length){ h+='<h3>Concluídos / cancelados</h3>'; for(var i=0;i<fe.length;i++) h+='<div class="card tap" onclick="openContact(\''+fe[i].id+'\')"><div class="row"><div class="grow"><div class="name">'+esc(fe[i].nome)+'</div><div class="sub">'+esc(fe[i].neg.imovel||'')+'</div></div><span class="tag">'+esc(fe[i].neg.estado)+'</span></div></div>'; }
+  openModal(h);
+}
 function vHoje(){
   var now=new Date(); var fimHoje=new Date(); fimHoje.setHours(23,59,59,999);
   var atrasados=[], hoje=[], semana=[], sem=[];
@@ -525,7 +697,7 @@ function vHoje(){
   srt(atrasados); srt(hoje); srt(semana);
   var hr=new Date().getHours();
   var h='<h2>'+(hr<12?'Bom dia':(hr<20?'Boa tarde':'Boa noite'))+', Josimar</h2>'+metaCard()+funilCard();
-  h+=alertasHoje()+circuloCard()+dezHojeCard()+(cfg.foco?'':matchesHoje());
+  h+=alertasHoje()+negHojeCard()+circuloCard()+dezHojeCard()+(cfg.foco?'':matchesHoje());
   var ct=contratosAlerta();
   if(ct.length && !cfg.foco){ h+='<h3 style="color:var(--red)">📄 Contratos a terminar ('+ct.length+')</h3>'; for(i=0;i<ct.length;i++) h+=angCard(ct[i]); }
   if(sem.length){ h+='<h3 style="color:var(--red)">⚠️ Sem agendamento ('+sem.length+')</h3>'; for(i=0;i<sem.length;i++) h+=contactCard(sem[i]); }
@@ -685,12 +857,12 @@ function vMais(){
   h+='<div class="card" style="margin-top:12px'+(cfg.foco?';border-color:var(--gold)':'')+'"><div class="row"><div class="grow"><b>🎯 Modo foco</b><div class="note" style="margin:0">Mostra só Hoje, Contactos, Leads e Agenda. Esconde o resto para se concentrar em contactar.</div></div>'+
      '<button class="btn sm '+(cfg.foco?'gold':'ghost')+'" style="margin-left:8px" onclick="setFoco('+(cfg.foco?0:1)+')">'+(cfg.foco?'Ligado':'Ligar')+'</button></div></div>';
   if(sess) h+=pushCard();
-  h+='<h3>Angariação</h3><div class="card"><button class="btn full" onclick="go(\'olx\')">🏠 Leads de anúncios</button><button class="btn ghost full" style="margin-top:8px" onclick="go(\'ang\')">📄 Contratos e comissões</button><button class="btn ghost full" style="margin-top:8px" onclick="numMes=0;go(\'num\')">📈 Números do mês</button><button class="btn ghost full" style="margin-top:8px" onclick="openAnaliseLink()">🔎 Analisar um imóvel</button></div>';
+  h+='<h3>Angariação</h3><div class="card"><button class="btn full" onclick="go(\'olx\')">🏠 Leads de anúncios</button><button class="btn ghost full" style="margin-top:8px" onclick="go(\'ang\')">📄 Contratos e comissões</button><button class="btn ghost full" style="margin-top:8px" onclick="numMes=0;go(\'num\')">📈 Números do mês</button><button class="btn ghost full" style="margin-top:8px" onclick="openAnaliseLink()">🔎 Analisar um imóvel</button><button class="btn ghost full" style="margin-top:8px" onclick="openNegocios()">🤝 Negócios (CPCV → escritura)</button></div>';
   h+='<h3>Captar clientes</h3><div class="card"><button class="btn gold full" onclick="openCaptar()">📝 Formulário “Diga-me o que procura”</button><button class="btn ghost full" style="margin-top:8px" onclick="openCirculo()">🤝 Círculo de influência</button><div class="note" style="margin-top:8px">Link e código QR para o Instagram, WhatsApp e cartas. Os pedidos entram aqui sozinhos.</div></div>';
   var hCut=h.length;
   h+='<details style="margin-top:16px"><summary style="font-weight:700;font-size:16px;padding:10px 0">⚙️ Definições</summary>';
   if(sess) h+='<h3>Buscas de anúncios</h3><div class="card" id="cbox">'+custosHtml()+'</div>';
-  if(sess) h+='<h3>Inteligência artificial</h3><div class="card"><button class="btn full" onclick="openManual()">🧠 Manual de vendas da IA</button><div class="note" style="margin-top:8px">As técnicas de persuasão que a IA aplica nas mensagens, argumentos e conselhos. Pode acrescentar ou mudar.</div></div>';
+  if(sess) h+='<h3>Inteligência artificial</h3><div class="card"><button class="btn full" onclick="openManual()">🧠 Manual de vendas da IA</button><button class=\"btn full\" style=\"margin-top:8px\" onclick=\"openVoz()\">🗣️ A minha voz</button><div class="note" style="margin-top:8px">As técnicas de persuasão que a IA aplica nas mensagens, argumentos e conselhos. Pode acrescentar ou mudar.</div></div>';
   h+='<h3>Alertas de acompanhamento</h3><div class="card">'+
      '<div class="g2"><div><label>Responder a contactos novos em até (horas)</label><input type="number" inputmode="numeric" min="1" value="'+cfg.rapidoH+'" onchange="setCfg(\'rapidoH\',this.value)"></div></div>'+
      '<div class="g2"><div><label>Compradores parados há (dias)</label><input type="number" inputmode="numeric" min="1" value="'+cfg.frioC+'" onchange="setCfg(\'frioC\',this.value)"></div>'+
@@ -776,10 +948,12 @@ function openContact(id){
      (c.orcamento?'<div><b>Valor:</b> '+esc(Number(c.orcamento).toLocaleString('pt-PT'))+' €</div>':'')+
      (c.notas?'<div class="note" style="margin-top:6px;white-space:pre-wrap">'+esc(c.notas)+'</div>':'')+
      '<div class="note" style="margin-top:6px">Criado: '+esc(fmt(c.criado))+'</div></div>';
+  h+=qualBloco(c);
   // estado rápido
   if(vendedor(c)){ var _im=db.imoveis.filter(function(m){ return m.dono===c.id; })[0]; h+='<div class="btns" style="margin:4px 0 6px"><button class="btn" onclick="'+(_im?'analisarImv(\''+_im.id+'\')':'openAnaliseLink()')+'">🔎 Analisar imóvel</button>'+(_im?'<button class="btn ghost" onclick="openRelatorio(\''+c.id+'\',\''+_im.id+'\')">📄 Estudo para o proprietário</button>':'')+'</div>'; }
   if(vendedor(c)) h+=angBloco(c)+imvDoDono(c);
   if(comprador(c)) h+=procuraBloco(c);
+  h+=negBloco(c);
   h+='<label>Mudar estado</label><select onchange="setEstado(\''+c.id+'\',this.value)">'+opts(ESTADOS,c.estado)+'</select>';
   // agendamentos
   h+='<h3>Agendamentos</h3>';
@@ -2834,7 +3008,7 @@ function registarAnuncio(lid){
 }
 
 /* ================= RELATÓRIO DE MERCADO PARA O PROPRIETÁRIO ================= */
-var AGENTE={nome:'Josimar Souza', cargo:'Consultor Imobiliário', agencia:'Imotrust', tel:'937 100 471', email:'josimar.souza@imotrust.pt'};
+var AGENTE={nome:'Josimar Souza', cargo:'Consultor Imobiliário', agencia:'Imotrust', ami:'27712', tel:'937 100 471', email:'josimar.souza@imotrust.pt'};
 var relHtml='';
 function estudoDe(c, m){ return (m&&m.estudos&&m.estudos[0]) || (c.estudos&&c.estudos[0]) || null; }
 function openRelatorio(cid, imvId){
@@ -2924,7 +3098,7 @@ function relatorioHtml(c, m, o, d, q){
   if(o.preco) h+='<div class="hl">Preço '+(arr?'de renda ':'de venda ')+'recomendado: <b>'+eur(o.preco)+(arr?'/mês':'')+'</b></div>';
   if(!arr) h+='<h2>Porquê trabalhar comigo</h2><p>Na '+esc(AGENTE.agencia)+', o prazo médio de venda é de <b>40 a 60 dias</b>. Acompanho o processo do início à escritura: preço, divulgação, visitas, negociação e documentação.</p>';
   h+='<div class="nt">Este documento é um estudo de mercado (análise comparativa) e não uma avaliação imobiliária. Os valores de mercado baseiam-se em preços <b>pedidos</b> em anúncios ativos na data do estudo, que podem diferir dos preços de venda finais'+(est?', e num estudo com fontes públicas':'')+'. O valor final depende do estado do imóvel, confirmado na visita.</div>';
-  h+='</div><div class="ft"><span><b>'+esc(AGENTE.nome)+'</b> · '+esc(AGENTE.cargo)+' · '+esc(AGENTE.agencia)+'</span><span>'+esc(AGENTE.tel)+' · '+esc(AGENTE.email)+'</span></div></div></body></html>';
+  h+='</div><div class="ft"><span><b>'+esc(AGENTE.nome)+'</b> · '+esc(AGENTE.cargo)+' · '+esc(AGENTE.agencia)+' · AMI '+esc(AGENTE.ami)+'</span><span>'+esc(AGENTE.tel)+' · '+esc(AGENTE.email)+'</span></div></div></body></html>';
   return h;
 }
 
